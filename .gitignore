@@ -1,0 +1,16 @@
+node_modules/
+dist/
+server/public/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.sql.gz
+*.dump
+*.tar.gz
+*.bak
+npm-debug.log*
