@@ -8,9 +8,11 @@ import { queryClient } from "@/lib/queryClient";
 
 const NAV_ITEMS = [
   { label: "Dashboard", icon: LayoutDashboard, href: "/" },
+  { label: "Departments", icon: Users, href: "/departments" },
   { label: "Employees", icon: Users, href: "/users" },
   { label: "Shifts", icon: CalendarClock, href: "/shifts" },
   { label: "Reports", icon: FileBarChart, href: "/reports" },
+  { label: "Monthly Reports", icon: FileBarChart, href: "/monthreports" },
   { label: "Settings", icon: Settings, href: "/settings" },
 ];
 

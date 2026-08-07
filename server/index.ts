@@ -8,6 +8,7 @@ import { serveStatic } from "./static";
 import { createServer } from "http";
 import { ZodError } from "zod";
 import { AttendanceError } from "./attendance";
+import { pool } from "./db";
 
 const app = express();
 const httpServer = createServer(app);
@@ -21,8 +22,17 @@ if (process.env.TRUST_PROXY) {
 declare module "http" {
   interface IncomingMessage {
     rawBody: unknown;
+    attendanceReceivedAt?: Date;
   }
 }
+
+// Capture request arrival before session/database middleware. Attendance action
+// routes use this timestamp so a slow session-store or database lookup cannot
+// move an employee's recorded click time forward.
+app.use((req, _res, next) => {
+  req.attendanceReceivedAt = new Date();
+  next();
+});
 
 app.use(
   express.json({
@@ -54,6 +64,35 @@ app.use("/api", (_req, res, next) => {
   next();
 });
 
+// Register health before registerRoutes(), whose PostgreSQL-backed session
+// middleware applies to the dashboard APIs. This keeps the health probe usable
+// even when the session store itself is slow or unavailable.
+app.get("/api/health", async (_req, res) => {
+  const startedAt = Date.now();
+  try {
+    await pool.query("select 1 as ok");
+    return res.status(200).json({
+      status: "ok",
+      service: "telegram-attendance-manager",
+      serverTime: new Date().toISOString(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      database: { ok: true, latencyMs: Date.now() - startedAt },
+    });
+  } catch (error: any) {
+    return res.status(503).json({
+      status: "degraded",
+      service: "telegram-attendance-manager",
+      serverTime: new Date().toISOString(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      database: {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: String(error?.message || "Database query failed").slice(0, 240),
+      },
+    });
+  }
+});
+
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
     hour: "numeric",
@@ -70,7 +109,10 @@ app.use((req, res, next) => {
 
   res.on("finish", () => {
     if (req.path.startsWith("/api")) {
-      log(`${req.method} ${req.path} ${res.statusCode} in ${Date.now() - startedAt}ms`);
+      const durationMs = Date.now() - startedAt;
+      const line = `${req.method} ${req.path} ${res.statusCode} in ${durationMs}ms`;
+      if (durationMs >= 5_000) console.warn(`[express] SLOW ${line}`);
+      else log(line);
     }
   });
 
@@ -84,6 +126,24 @@ app.use((req, res, next) => {
     await runMigrations();
     log("Database migrations completed.");
   }
+
+  app.use((req, res, next) => {
+  const blockedPaths = [
+    "/api/.env",
+    "/api/env",
+    "/api/config",
+    "/api/settings",
+    "/api/graphql",
+    "/api/gql",
+    "/.env",
+  ];
+
+  if (blockedPaths.includes(req.path)) {
+    return res.status(404).json({ message: "Not found" });
+  }
+
+  next();
+});
 
   await registerRoutes(httpServer, app);
 

@@ -96,10 +96,17 @@ export default function ReportsPage() {
               </thead>
               <tbody className="divide-y divide-border/30">
                 {breaks.map((log) => {
-                  const duration = log.duration || 
-                    (log.endTime 
-                      ? Math.round((new Date(log.endTime).getTime() - new Date(log.startTime).getTime()) / 60000) 
-                      : null);
+                  // Completed break.duration is authoritative. For an active
+                  // break, use the same ceiling rule as the server so reports
+                  // and Telegram status never disagree because of rounding.
+                  const duration = log.duration ?? Math.max(
+                    0,
+                    Math.ceil(
+                      ((log.endTime ? new Date(log.endTime).getTime() : Date.now()) -
+                        new Date(log.startTime).getTime()) /
+                        60_000,
+                    ),
+                  );
 
                   return (
                     <tr key={log.id} className="hover:bg-muted/30 transition-colors group">
@@ -133,7 +140,7 @@ export default function ReportsPage() {
                         {log.endTime ? formatInTimeZone(new Date(log.endTime), 'Asia/Colombo', "h:mm a") : <span className="text-orange-500 font-medium animate-pulse">Active</span>}
                       </td>
                       <td className="p-4 text-right">
-                        {duration ? (
+                        {duration > 0 ? (
                           <span className="font-mono text-sm font-medium">{duration} min</span>
                         ) : (
                           <span className="text-xs text-muted-foreground">--</span>

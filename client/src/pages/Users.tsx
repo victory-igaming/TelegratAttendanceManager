@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
 import { queryClient } from "@/lib/queryClient";
 import { Pencil, Plus, Search, ShieldCheck, UserRoundCheck } from "lucide-react";
@@ -13,7 +14,7 @@ import { Pencil, Plus, Search, ShieldCheck, UserRoundCheck } from "lucide-react"
 type EmployeeForm = {
   employeeCode: string;
   fullName: string;
-  department: string;
+  departmentId: string;
   email: string;
   telegramId: string;
   pin: string;
@@ -23,7 +24,7 @@ type EmployeeForm = {
 const EMPTY_FORM: EmployeeForm = {
   employeeCode: "",
   fullName: "",
-  department: "",
+  departmentId: "",
   email: "",
   telegramId: "",
   pin: "",
@@ -34,7 +35,7 @@ async function saveEmployee(id: number | null, form: EmployeeForm) {
   const response = await fetch(id ? `/api/users/${id}` : "/api/users", {
     method: id ? "PATCH" : "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(form),
+    body: JSON.stringify({ ...form, departmentId: form.departmentId ? Number(form.departmentId) : null }),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.message || "Unable to save employee");
@@ -47,6 +48,7 @@ export default function UsersPage() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState<EmployeeForm>(EMPTY_FORM);
   const { data: users = [], isLoading } = useQuery<any[]>({ queryKey: ["/api/users"] });
+  const { data: departments = [] } = useQuery<any[]>({ queryKey: ["/api/departments"] });
 
   const saveMutation = useMutation({
     mutationFn: () => saveEmployee(editingId, form),
@@ -69,7 +71,7 @@ export default function UsersPage() {
     setForm({
       employeeCode: user.employeeCode || "",
       fullName: user.fullName || "",
-      department: user.department || "",
+      departmentId: user.departmentId ? String(user.departmentId) : "",
       email: user.email || "",
       telegramId: user.telegramId || "",
       pin: "",
@@ -89,7 +91,19 @@ export default function UsersPage() {
             <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); saveMutation.mutate(); }}>
               <div className="space-y-2"><Label>Employee code</Label><Input placeholder="EMP-0042" value={form.employeeCode} onChange={(event) => setForm({ ...form, employeeCode: event.target.value.toUpperCase() })} required /></div>
               <div className="space-y-2"><Label>Full name</Label><Input value={form.fullName} onChange={(event) => setForm({ ...form, fullName: event.target.value })} required /></div>
-              <div className="space-y-2"><Label>Department</Label><Input placeholder="Sales" value={form.department} onChange={(event) => setForm({ ...form, department: event.target.value })} /></div>
+              <div className="space-y-2">
+                <Label>Department</Label>
+                <Select value={form.departmentId || "unassigned"} onValueChange={(value) => setForm({ ...form, departmentId: value === "unassigned" ? "" : value })}>
+                  <SelectTrigger><SelectValue placeholder="Select department" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="unassigned">Unassigned — uses company defaults</SelectItem>
+                    {departments.filter((department) => department.isActive || String(department.id) === form.departmentId).map((department) => (
+                      <SelectItem key={department.id} value={String(department.id)}>{department.name}{department.isActive ? "" : " (Inactive)"}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">The employee receives the break types and limits configured for this department.</p>
+              </div>
               <div className="space-y-2"><Label>Email</Label><Input type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></div>
               <div className="space-y-2"><Label>Personal Telegram ID</Label><Input placeholder="Optional for shared workstations" value={form.telegramId} onChange={(event) => setForm({ ...form, telegramId: event.target.value })} /></div>
               <div className="space-y-2"><Label>{editingId ? "New PIN (leave blank to keep current)" : "Shared-workstation PIN"}</Label><Input type="password" inputMode="numeric" placeholder="4–12 digits" value={form.pin} onChange={(event) => setForm({ ...form, pin: event.target.value })} /></div>

@@ -1,6 +1,8 @@
 import { db } from "./db";
 import {
   users,
+  departments,
+  departmentBreakPolicies,
   breaks,
   breakCategories,
   botSettings,
@@ -13,6 +15,9 @@ import {
   auditLogs,
   type User,
   type InsertUser,
+  type Department,
+  type InsertDepartment,
+  type DepartmentBreakPolicy,
   type Break,
   type InsertBreak,
   type BreakCategory,
@@ -24,7 +29,7 @@ import {
   type Workstation,
   type OfficeNetwork,
 } from "@shared/schema";
-import { eq, and, isNull, desc, gte, lte, sql } from "drizzle-orm";
+import { eq, and, isNull, desc, gte, lte, sql, asc } from "drizzle-orm";
 
 export type BreakFilters = {
   userId?: number;
@@ -40,6 +45,40 @@ export type ShiftFilters = {
   startDate?: Date;
   endDate?: Date;
   activeOnly?: boolean;
+};
+
+export type DepartmentSummary = Department & { employeeCount: number };
+
+export type DepartmentBreakPolicyView = {
+  policyId: number | null;
+  departmentId: number;
+  categoryId: number;
+  name: string;
+  icon: string | null;
+  startCommand: string;
+  endCommand: string;
+  includeInTotalAllowance: boolean;
+  countsTowardAllowance: boolean;
+  globalIsActive: boolean;
+  defaultDuration: number;
+  defaultMaxOccurrences: number | null;
+  duration: number;
+  maxOccurrences: number | null;
+  isActive: boolean;
+};
+
+export type EffectiveBreakCategory = BreakCategory & {
+  departmentId: number | null;
+  departmentPolicyId: number | null;
+  defaultDuration: number;
+  defaultMaxOccurrences: number | null;
+};
+
+export type DepartmentPolicyUpdate = {
+  categoryId: number;
+  duration: number;
+  maxOccurrences: number | null;
+  isActive: boolean;
 };
 
 export class DatabaseStorage {
@@ -90,6 +129,229 @@ export class DatabaseStorage {
     return db.select().from(users).orderBy(users.fullName);
   }
 
+  // Departments and department-specific break rules
+  async getDepartments(): Promise<DepartmentSummary[]> {
+    const rows = await db
+      .select({
+        id: departments.id,
+        name: departments.name,
+        description: departments.description,
+        isActive: departments.isActive,
+        createdAt: departments.createdAt,
+        updatedAt: departments.updatedAt,
+        employeeCount: sql<number>`count(${users.id})::int`,
+      })
+      .from(departments)
+      .leftJoin(users, eq(users.departmentId, departments.id))
+      .groupBy(departments.id)
+      .orderBy(asc(departments.name));
+
+    return rows.map((row) => ({ ...row, employeeCount: Number(row.employeeCount || 0) }));
+  }
+
+  async getDepartment(id: number): Promise<Department | undefined> {
+    const [department] = await db.select().from(departments).where(eq(departments.id, id));
+    return department;
+  }
+
+  async getDepartmentByName(name: string): Promise<Department | undefined> {
+    const normalized = name.trim();
+    if (!normalized) return undefined;
+    const [department] = await db
+      .select()
+      .from(departments)
+      .where(sql`lower(${departments.name}) = lower(${normalized})`);
+    return department;
+  }
+
+  async createDepartment(values: InsertDepartment): Promise<Department> {
+    const department = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(departments)
+        .values({
+          ...values,
+          name: values.name.trim(),
+          description: values.description?.trim() || null,
+          isActive: values.isActive ?? true,
+          updatedAt: new Date(),
+        })
+        .returning();
+
+      const categories = await tx.select().from(breakCategories);
+      if (categories.length) {
+        await tx.insert(departmentBreakPolicies).values(
+          categories.map((category) => ({
+            departmentId: created.id,
+            categoryId: category.id,
+            duration: category.duration,
+            maxOccurrences: category.maxOccurrences,
+            isActive: true,
+            updatedAt: new Date(),
+          })),
+        );
+      }
+      return created;
+    });
+    return department;
+  }
+
+  async updateDepartment(id: number, updates: Partial<Department>): Promise<Department> {
+    return db.transaction(async (tx) => {
+      const normalized = {
+        ...updates,
+        name: updates.name?.trim(),
+        description:
+          updates.description === undefined ? undefined : updates.description?.trim() || null,
+        updatedAt: new Date(),
+      };
+      const [updated] = await tx
+        .update(departments)
+        .set(normalized)
+        .where(eq(departments.id, id))
+        .returning();
+      if (!updated) throw new Error("Department not found");
+
+      if (updates.name !== undefined) {
+        await tx
+          .update(users)
+          .set({ department: updated.name, updatedAt: new Date() })
+          .where(eq(users.departmentId, id));
+      }
+      return updated;
+    });
+  }
+
+  async getDepartmentBreakPolicies(departmentId: number): Promise<DepartmentBreakPolicyView[]> {
+    const [categories, policies] = await Promise.all([
+      this.getBreakCategories(),
+      db
+        .select()
+        .from(departmentBreakPolicies)
+        .where(eq(departmentBreakPolicies.departmentId, departmentId)),
+    ]);
+    const policyMap = new Map(policies.map((policy) => [policy.categoryId, policy]));
+
+    return categories.map((category) => {
+      const policy = policyMap.get(category.id);
+      return {
+        policyId: policy?.id ?? null,
+        departmentId,
+        categoryId: category.id,
+        name: category.name,
+        icon: category.icon,
+        startCommand: category.startCommand,
+        endCommand: category.endCommand,
+        includeInTotalAllowance: category.includeInTotalAllowance !== false,
+        countsTowardAllowance: category.countsTowardAllowance !== false,
+        globalIsActive: category.isActive !== false,
+        defaultDuration: category.duration,
+        defaultMaxOccurrences: category.maxOccurrences,
+        duration: policy?.duration ?? category.duration,
+        maxOccurrences: policy ? policy.maxOccurrences : category.maxOccurrences,
+        isActive: policy?.isActive ?? true,
+      };
+    });
+  }
+
+  async saveDepartmentBreakPolicies(
+    departmentId: number,
+    policies: DepartmentPolicyUpdate[],
+  ): Promise<DepartmentBreakPolicyView[]> {
+    const department = await this.getDepartment(departmentId);
+    if (!department) throw new Error("Department not found");
+
+    await db.transaction(async (tx) => {
+      for (const policy of policies) {
+        await tx
+          .insert(departmentBreakPolicies)
+          .values({
+            departmentId,
+            categoryId: policy.categoryId,
+            duration: policy.duration,
+            maxOccurrences: policy.maxOccurrences,
+            isActive: policy.isActive,
+            updatedAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: [
+              departmentBreakPolicies.departmentId,
+              departmentBreakPolicies.categoryId,
+            ],
+            set: {
+              duration: policy.duration,
+              maxOccurrences: policy.maxOccurrences,
+              isActive: policy.isActive,
+              updatedAt: new Date(),
+            },
+          });
+      }
+    });
+
+    return this.getDepartmentBreakPolicies(departmentId);
+  }
+
+  async getEffectiveBreakCategoriesForUser(userId: number): Promise<EffectiveBreakCategory[]> {
+    const user = await this.getUser(userId);
+    if (!user) return [];
+
+    const categories = (await this.getBreakCategories()).filter(
+      (category) => category.isActive !== false,
+    );
+    if (!user.departmentId) {
+      return categories.map((category) => ({
+        ...category,
+        departmentId: null,
+        departmentPolicyId: null,
+        defaultDuration: category.duration,
+        defaultMaxOccurrences: category.maxOccurrences,
+      }));
+    }
+
+    const policies = await db
+      .select()
+      .from(departmentBreakPolicies)
+      .where(eq(departmentBreakPolicies.departmentId, user.departmentId));
+    const policyMap = new Map(policies.map((policy) => [policy.categoryId, policy]));
+
+    return categories
+      .map((category): EffectiveBreakCategory | null => {
+        const policy = policyMap.get(category.id);
+        if (policy?.isActive === false) return null;
+        return {
+          ...category,
+          duration: policy?.duration ?? category.duration,
+          maxOccurrences: policy ? policy.maxOccurrences : category.maxOccurrences,
+          isActive: true,
+          departmentId: user.departmentId,
+          departmentPolicyId: policy?.id ?? null,
+          defaultDuration: category.duration,
+          defaultMaxOccurrences: category.maxOccurrences,
+        };
+      })
+      .filter((category): category is EffectiveBreakCategory => Boolean(category));
+  }
+
+  async getEffectiveBreakCategoryForUser(
+    userId: number,
+    categoryId: number,
+  ): Promise<EffectiveBreakCategory | undefined> {
+    return (await this.getEffectiveBreakCategoriesForUser(userId)).find(
+      (category) => category.id === categoryId,
+    );
+  }
+
+  async getEffectiveBreakCategoryByCommandForUser(
+    userId: number,
+    command: string,
+  ): Promise<EffectiveBreakCategory | undefined> {
+    const normalized = command.toLowerCase();
+    return (await this.getEffectiveBreakCategoriesForUser(userId)).find(
+      (category) =>
+        category.startCommand.toLowerCase() === normalized ||
+        category.endCommand.toLowerCase() === normalized,
+    );
+  }
+
   // Shifts
   async createShift(values: typeof shifts.$inferInsert): Promise<Shift> {
     const [shift] = await db.insert(shifts).values(values).returning();
@@ -107,6 +369,44 @@ export class DatabaseStorage {
       .from(shifts)
       .where(and(eq(shifts.userId, userId), isNull(shifts.endTime)))
       .orderBy(desc(shifts.startTime));
+    return shift;
+  }
+
+  async updateShiftBreakAllowance(
+    id: number,
+    breakAllowanceMinutes: number,
+  ): Promise<Shift> {
+    const normalizedAllowance = Math.max(
+      0,
+      Math.floor(Number(breakAllowanceMinutes) || 0),
+    );
+
+    const [shift] = await db
+      .update(shifts)
+      .set({ breakAllowanceMinutes: normalizedAllowance })
+      .where(eq(shifts.id, id))
+      .returning();
+
+    if (!shift) throw new Error("Shift not found");
+    return shift;
+  }
+
+  async updateShiftBreakTotal(
+    id: number,
+    totalBreakMinutes: number,
+  ): Promise<Shift> {
+    const normalizedTotal = Math.max(
+      0,
+      Math.floor(Number(totalBreakMinutes) || 0),
+    );
+
+    const [shift] = await db
+      .update(shifts)
+      .set({ totalBreakMinutes: normalizedTotal })
+      .where(eq(shifts.id, id))
+      .returning();
+
+    if (!shift) throw new Error("Shift not found");
     return shift;
   }
 
@@ -142,7 +442,13 @@ export class DatabaseStorage {
     const rows = await db
       .select({ total: sql<number>`coalesce(sum(${breaks.duration}), 0)::int` })
       .from(breaks)
-      .where(and(eq(breaks.shiftId, shiftId), eq(breaks.countsTowardAllowance, true), sql`${breaks.duration} is not null`));
+      .where(
+        and(
+          eq(breaks.shiftId, shiftId),
+          eq(breaks.countsTowardAllowance, true),
+          sql`${breaks.duration} is not null`,
+        ),
+      );
     const total = Number(rows[0]?.total || 0);
     await db.update(shifts).set({ totalBreakMinutes: total }).where(eq(shifts.id, shiftId));
     return total;
@@ -154,7 +460,12 @@ export class DatabaseStorage {
     return newBreak;
   }
 
-  async endBreak(id: number, endTime: Date, duration: number, exceededAllowance = false): Promise<Break> {
+  async endBreak(
+    id: number,
+    endTime: Date,
+    duration: number,
+    exceededAllowance = false,
+  ): Promise<Break> {
     const [updatedBreak] = await db
       .update(breaks)
       .set({ endTime, duration, exceededAllowance })
@@ -202,7 +513,7 @@ export class DatabaseStorage {
     return Number(rows[0]?.total || 0);
   }
 
-  // Break categories
+  // Company-default break categories
   async getBreakCategories(): Promise<BreakCategory[]> {
     return db.select().from(breakCategories).orderBy(breakCategories.name);
   }
@@ -213,7 +524,10 @@ export class DatabaseStorage {
   }
 
   async getBreakCategoryByCommand(command: string): Promise<BreakCategory | undefined> {
-    const categories = await db.select().from(breakCategories).where(eq(breakCategories.isActive, true));
+    const categories = await db
+      .select()
+      .from(breakCategories)
+      .where(eq(breakCategories.isActive, true));
     return categories.find(
       (category) =>
         category.startCommand.toLowerCase() === command.toLowerCase() ||
@@ -222,8 +536,23 @@ export class DatabaseStorage {
   }
 
   async createBreakCategory(category: InsertBreakCategory): Promise<BreakCategory> {
-    const [newCategory] = await db.insert(breakCategories).values(category).returning();
-    return newCategory;
+    return db.transaction(async (tx) => {
+      const [newCategory] = await tx.insert(breakCategories).values(category).returning();
+      const allDepartments = await tx.select({ id: departments.id }).from(departments);
+      if (allDepartments.length) {
+        await tx.insert(departmentBreakPolicies).values(
+          allDepartments.map((department) => ({
+            departmentId: department.id,
+            categoryId: newCategory.id,
+            duration: newCategory.duration,
+            maxOccurrences: newCategory.maxOccurrences,
+            isActive: newCategory.isActive !== false,
+            updatedAt: new Date(),
+          })),
+        );
+      }
+      return newCategory;
+    });
   }
 
   async updateBreakCategory(id: number, updates: Partial<BreakCategory>): Promise<BreakCategory> {
@@ -257,7 +586,9 @@ export class DatabaseStorage {
         endCommand: "endmeal",
         duration: 30,
         maxOccurrences: 1,
+        includeInTotalAllowance: true,
         countsTowardAllowance: true,
+        icon: "🍽️",
         isActive: true,
       },
       {
@@ -266,15 +597,20 @@ export class DatabaseStorage {
         endCommand: "endsmoke",
         duration: 10,
         maxOccurrences: 3,
+        includeInTotalAllowance: true,
         countsTowardAllowance: true,
+        icon: "🚬",
         isActive: true,
       },
       {
-        name: "Short Break",
-        startCommand: "shortbreak",
-        endCommand: "endshortbreak",
-        duration: 15,
+        name: "Tea Break",
+        startCommand: "tea",
+        endCommand: "endtea",
+        duration: 10,
+        maxOccurrences: null,
+        includeInTotalAllowance: true,
         countsTowardAllowance: true,
+        icon: "🫖",
         isActive: true,
       },
     ];
@@ -284,6 +620,50 @@ export class DatabaseStorage {
         .insert(breakCategories)
         .values(category)
         .onConflictDoNothing({ target: breakCategories.startCommand });
+    }
+
+    // Upgrade any legacy text-only department assignments that escaped the SQL migration.
+    const allUsers = await this.getAllUsers();
+    for (const user of allUsers) {
+      if (user.departmentId || !user.department?.trim()) continue;
+      let department = await this.getDepartmentByName(user.department);
+      if (!department) {
+        department = await this.createDepartment({
+          name: user.department.trim(),
+          description: null,
+          isActive: true,
+        });
+      }
+      await this.updateUser(user.id, {
+        departmentId: department.id,
+        department: department.name,
+      });
+    }
+
+    // Fill any missing policy rows without overwriting department-specific changes.
+    const [allDepartments, categories] = await Promise.all([
+      db.select().from(departments),
+      this.getBreakCategories(),
+    ]);
+    for (const department of allDepartments) {
+      for (const category of categories) {
+        await db
+          .insert(departmentBreakPolicies)
+          .values({
+            departmentId: department.id,
+            categoryId: category.id,
+            duration: category.duration,
+            maxOccurrences: category.maxOccurrences,
+            isActive: true,
+            updatedAt: new Date(),
+          })
+          .onConflictDoNothing({
+            target: [
+              departmentBreakPolicies.departmentId,
+              departmentBreakPolicies.categoryId,
+            ],
+          });
+      }
     }
   }
 
@@ -375,7 +755,12 @@ export class DatabaseStorage {
     const [binding] = await db
       .select()
       .from(workstationBindings)
-      .where(and(eq(workstationBindings.workstationId, workstationId), isNull(workstationBindings.unboundAt)));
+      .where(
+        and(
+          eq(workstationBindings.workstationId, workstationId),
+          isNull(workstationBindings.unboundAt),
+        ),
+      );
     return binding;
   }
 
@@ -383,7 +768,9 @@ export class DatabaseStorage {
     const [binding] = await db
       .select()
       .from(workstationBindings)
-      .where(and(eq(workstationBindings.userId, userId), isNull(workstationBindings.unboundAt)));
+      .where(
+        and(eq(workstationBindings.userId, userId), isNull(workstationBindings.unboundAt)),
+      );
     return binding;
   }
 
@@ -420,7 +807,12 @@ export class DatabaseStorage {
     await db
       .update(workstationBindings)
       .set({ unboundAt: new Date() })
-      .where(and(eq(workstationBindings.workstationId, workstationId), isNull(workstationBindings.unboundAt)));
+      .where(
+        and(
+          eq(workstationBindings.workstationId, workstationId),
+          isNull(workstationBindings.unboundAt),
+        ),
+      );
   }
 
   // Office networks

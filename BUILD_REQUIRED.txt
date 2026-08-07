@@ -1,0 +1,15 @@
+IMPORTANT: rebuild before starting this release.
+
+The previous compiled dist/index.cjs is intentionally not included because it would contain the old v2.6.1 timing behavior.
+
+Run in the extracted project directory:
+
+  npm install
+  npm run check
+  npm test
+  npm run build
+  npm start
+
+If you deploy with PM2, run npm run build first and then restart the existing PM2 process.
+
+No database schema migration is required specifically for v2.6.2.

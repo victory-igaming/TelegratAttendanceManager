@@ -77,6 +77,16 @@ export const api = {
           totalBreaks: z.number(),
           totalDuration: z.number(),
           activeUsers: z.number(),
+          onBreak: z.number(),
+          activeShifts: z.number(),
+          shiftsToday: z.number(),
+
+          weeklyActivity: z.array(
+            z.object({
+              name: z.string(),
+              breaks: z.number(),
+            })
+          ),
         }),
       },
     }

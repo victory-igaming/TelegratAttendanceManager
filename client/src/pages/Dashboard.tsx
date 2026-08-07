@@ -10,7 +10,7 @@ import { api } from "@shared/routes";
 
 export default function Dashboard() {
   const { data: stats, isLoading: statsLoading } = useQuery<any>({
-    queryKey: [api.stats.summary.path, 'daily'],
+    queryKey: [api.stats.summary.path],
   });
   const { data: activeBreaks, isLoading: activeLoading } = useActiveBreaks();
 

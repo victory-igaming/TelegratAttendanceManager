@@ -2,10 +2,10 @@ import type { Express, Request, Response, NextFunction } from "express";
 import type { Server } from "http";
 import { timingSafeEqual } from "crypto";
 import { storage } from "./storage";
-import { pool } from "./db";
+import { databaseTimeouts, pool } from "./db";
 import { api } from "@shared/routes";
 import { createXlsxBuffer } from "./xlsx";
-import { setupBot, processUpdate, getBotUpdates, getTelegramFileStream, refreshUserPhoto } from "./bot";
+import { setupBot, processUpdate, getBotUpdates, getTelegramFileStream, refreshUserPhoto, getBotDiagnostics } from "./bot";
 import { sendMail, verifyMailTransport } from "./mail";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
@@ -61,17 +61,42 @@ function requestIp(req: Request): string {
   return normalizeIp(req.ip || req.socket.remoteAddress || "");
 }
 
+function requestArrivalTime(req: Request): Date {
+  return req.attendanceReceivedAt instanceof Date
+    ? new Date(req.attendanceReceivedAt.getTime())
+    : new Date();
+}
+
+async function databasePing() {
+  const startedAt = Date.now();
+  try {
+    await pool.query("select 1 as ok");
+    return { ok: true, latencyMs: Date.now() - startedAt, error: null as string | null };
+  } catch (error: any) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: String(error?.message || "Database query failed").slice(0, 240),
+    };
+  }
+}
+
 async function networkContext(req: Request) {
-  const settings = await storage.getBotSettings();
-  const networks = (await storage.getOfficeNetworks()).filter((network) => network.isActive);
+  const [settings, networkRows] = await Promise.all([
+    storage.getBotSettings(),
+    storage.getOfficeNetworks(),
+  ]);
+  const networks = networkRows.filter((network) => network.isActive);
   const ipAddress = requestIp(req);
-  const networkVerified = networks.some((network) => isIpInCidr(ipAddress, network.cidr));
+  const matchedNetwork =
+    networks.find((network) => isIpInCidr(ipAddress, network.cidr)) || null;
+  const networkVerified = Boolean(matchedNetwork);
   return {
     ipAddress,
     networkVerified: settings?.requireNetworkVerification ? networkVerified : true,
     rawNetworkMatch: networkVerified,
     requireNetworkVerification: Boolean(settings?.requireNetworkVerification),
-    matchedNetwork: networks.find((network) => isIpInCidr(ipAddress, network.cidr)) || null,
+    matchedNetwork,
   };
 }
 
@@ -94,10 +119,27 @@ const breakCategoryInput = z.object({
   endCommand: z.string().trim().regex(/^[a-z0-9_]+$/i),
   duration: z.coerce.number().int().min(1).max(480),
   maxOccurrences: z.coerce.number().int().min(1).max(50).optional().nullable(),
+  includeInTotalAllowance: z.boolean().optional(),
   countsTowardAllowance: z.boolean().optional(),
   notificationTime: z.string().max(20).optional().nullable(),
   country: z.string().max(80).optional().nullable(),
+  icon: z.string().trim().max(10).optional().nullable(),
   isActive: z.boolean().optional(),
+}).strict();
+
+const departmentInput = z.object({
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(500).optional().nullable(),
+  isActive: z.boolean().optional(),
+});
+
+const departmentPoliciesInput = z.object({
+  policies: z.array(z.object({
+    categoryId: z.coerce.number().int().positive(),
+    duration: z.coerce.number().int().min(1).max(480),
+    maxOccurrences: z.coerce.number().int().min(1).max(50).nullable(),
+    isActive: z.boolean(),
+  })).max(100),
 });
 
 const officeNetworkInput = z.object({
@@ -189,7 +231,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     session({
       name: "attendance.sid",
       secret: sessionSecret || "development-only-change-me",
-      store: new PgSessionStore({ pool, createTableIfMissing: true }),
+      store: new PgSessionStore({ pool, createTableIfMissing: false  }),
       resave: false,
       saveUninitialized: false,
       cookie: {
@@ -273,7 +315,67 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     return res.json(req.session.user);
   });
 
-  app.get("/api/health", (_req, res) => res.json({ status: "ok", service: "telegram-attendance-manager" }));
+  app.get("/api/settings/diagnostics", requireAuth, asyncRoute(async (_req, res) => {
+    const database = await databasePing();
+    res.json({
+      serverTime: new Date().toISOString(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      database: {
+        ...database,
+        connectionTimeoutMs: databaseTimeouts.connectionTimeoutMillis,
+        queryTimeoutMs: databaseTimeouts.queryTimeoutMillis,
+      },
+      telegram: getBotDiagnostics(),
+    });
+  }));
+
+  // Department administration and department-specific break policies
+  app.get("/api/departments", requireAuth, asyncRoute(async (_req, res) => {
+    res.json(await storage.getDepartments());
+  }));
+
+  app.post("/api/departments", requireAuth, asyncRoute(async (req, res) => {
+    const input = departmentInput.parse(req.body);
+    const existing = await storage.getDepartmentByName(input.name);
+    if (existing) return res.status(409).json({ message: "A department with this name already exists" });
+    res.status(201).json(await storage.createDepartment({
+      name: input.name,
+      description: input.description || null,
+      isActive: input.isActive ?? true,
+    }));
+  }));
+
+  app.patch("/api/departments/:id", requireAuth, asyncRoute(async (req, res) => {
+    const departmentId = Number(req.params.id);
+    const input = departmentInput.partial().parse(req.body);
+    if (input.name) {
+      const existing = await storage.getDepartmentByName(input.name);
+      if (existing && existing.id !== departmentId) {
+        return res.status(409).json({ message: "A department with this name already exists" });
+      }
+    }
+    const department = await storage.getDepartment(departmentId);
+    if (!department) return res.status(404).json({ message: "Department not found" });
+    res.json(await storage.updateDepartment(departmentId, input));
+  }));
+
+  app.get("/api/departments/:id/policies", requireAuth, asyncRoute(async (req, res) => {
+    const departmentId = Number(req.params.id);
+    const department = await storage.getDepartment(departmentId);
+    if (!department) return res.status(404).json({ message: "Department not found" });
+    res.json(await storage.getDepartmentBreakPolicies(departmentId));
+  }));
+
+  app.put("/api/departments/:id/policies", requireAuth, asyncRoute(async (req, res) => {
+    const departmentId = Number(req.params.id);
+    const input = departmentPoliciesInput.parse(req.body);
+    const categories = await storage.getBreakCategories();
+    const validIds = new Set(categories.map((category) => category.id));
+    if (input.policies.some((policy) => !validIds.has(policy.categoryId))) {
+      return res.status(400).json({ message: "One or more break types are invalid" });
+    }
+    res.json(await storage.saveDepartmentBreakPolicies(departmentId, input.policies));
+  }));
 
   // Employee administration
   app.get(api.users.list.path, requireAuth, asyncRoute(async (_req, res) => {
@@ -290,7 +392,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     employeeCode: z.string().trim().min(2).max(40),
     fullName: z.string().trim().min(2).max(120),
     email: z.string().email().optional().or(z.literal("")),
-    department: z.string().max(100).optional(),
+    departmentId: z.coerce.number().int().positive().optional().nullable(),
+    // Accepted for compatibility with older clients; departmentId is authoritative.
+    department: z.string().trim().max(100).optional(),
     telegramId: z.string().max(40).optional().or(z.literal("")),
     pin: z.string().regex(/^\d{4,12}$/).optional().or(z.literal("")),
     timezone: z.string().optional(),
@@ -301,11 +405,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.post("/api/users", requireAuth, asyncRoute(async (req, res) => {
     const input = employeeInput.parse(req.body);
+    let department = input.departmentId
+      ? await storage.getDepartment(input.departmentId)
+      : input.department
+        ? await storage.getDepartmentByName(input.department)
+        : undefined;
+    if ((input.departmentId || input.department) && !department) {
+      return res.status(400).json({ message: "Select a valid department" });
+    }
     const employee = await storage.createUser({
       employeeCode: input.employeeCode,
       fullName: input.fullName,
       email: input.email || null,
-      department: input.department || null,
+      departmentId: department?.id || null,
+      department: department?.name || null,
       telegramId: input.telegramId || null,
       pinHash: input.pin ? await hashPin(input.pin) : null,
       timezone: input.timezone || "Asia/Colombo",
@@ -320,6 +433,23 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     const input = employeeInput.partial().parse(req.body);
     const updates: any = { ...input };
     delete updates.pin;
+    delete updates.department;
+
+    const departmentWasProvided = Object.prototype.hasOwnProperty.call(input, "departmentId") ||
+      Object.prototype.hasOwnProperty.call(input, "department");
+    if (departmentWasProvided) {
+      const department = input.departmentId
+        ? await storage.getDepartment(input.departmentId)
+        : input.department
+          ? await storage.getDepartmentByName(input.department)
+          : undefined;
+      if ((input.departmentId || input.department) && !department) {
+        return res.status(400).json({ message: "Select a valid department" });
+      }
+      updates.departmentId = department?.id || null;
+      updates.department = department?.name || null;
+    }
+
     if (input.pin) updates.pinHash = await hashPin(input.pin);
     if (input.telegramId === "") updates.telegramId = null;
     if (input.email === "") updates.email = null;
@@ -374,6 +504,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       storage.getShifts({ date: today }),
       storage.getShifts({ activeOnly: true }),
     ]);
+    // console.log("========== DASHBOARD STATS DEBUG ==========");
+    // console.log("Today:", today);
+    // console.log("Active shifts count:", activeShifts.length);
+    // console.log(
+    //   "Active shifts:",
+    //   activeShifts.map((shift) => ({
+    //     id: shift.id,
+    //     userId: shift.userId,
+    //     startTime: shift.startTime,
+    //     endTime: shift.endTime,
+    //     status: shift.status,
+    //     date: shift.date,
+    //   }))
+    // );
+    // console.log("Breaks today:", breakRows.length);
+    // console.log("Active breaks:", activeBreaks.length);
+    // console.log("Shifts today:", todayShifts.length);
+    // console.log("===========================================");
+
     const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const lastWeek = await storage.getBreaks({ startDate: new Date(Date.now() - 7 * 86400_000) });
     const weeklyActivity = days.map((name, index) => ({
@@ -407,12 +556,33 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.post(api.settings.categories.create.path, requireAuth, asyncRoute(async (req, res) => {
     const input = breakCategoryInput.parse(req.body);
-    res.status(201).json(await storage.createBreakCategory({ ...input, isActive: true }));
+
+    const created = await storage.createBreakCategory({
+      ...input,
+      includeInTotalAllowance: input.includeInTotalAllowance ?? true,
+      countsTowardAllowance: input.countsTowardAllowance ?? true,
+      isActive: input.isActive ?? true,
+    });
+
+    res.status(201).json(created);
   }));
 
   app.patch("/api/settings/categories/:id", requireAuth, asyncRoute(async (req, res) => {
-    const input = breakCategoryInput.partial().parse(req.body);
-    res.json(await storage.updateBreakCategory(Number(req.params.id), input));
+    const categoryId = Number(req.params.id);
+    if (!Number.isSafeInteger(categoryId) || categoryId <= 0) {
+      return res.status(400).json({ message: "Invalid break category ID" });
+    }
+
+    // partial().strict() preserves false values and rejects unknown fields.
+    // This prevents includeInTotalAllowance=false from being silently dropped.
+    const input = breakCategoryInput.partial().strict().parse(req.body);
+
+    const updated = await storage.updateBreakCategory(categoryId, input);
+    if (!updated) {
+      return res.status(404).json({ message: "Break category not found" });
+    }
+
+    res.json(updated);
   }));
 
   app.delete(api.settings.categories.delete.path, requireAuth, asyncRoute(async (req, res) => {
@@ -585,7 +755,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     }
 
     const network = await networkContext(req);
-    res.json({ status: await getAttendanceStatus(employee.id), network, sharedWorkstation: Boolean(workstation) });
+    res.json({
+      status: await getAttendanceStatus(employee.id, requestArrivalTime(req)),
+      network,
+      sharedWorkstation: Boolean(workstation),
+    });
   }));
 
   app.post("/api/attendance/logout", requireEmployee, asyncRoute(async (req, res) => {
@@ -602,48 +776,53 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   }));
 
   app.get("/api/attendance/status", requireEmployee, asyncRoute(async (req, res) => {
+    const statusAt = requestArrivalTime(req);
     const network = await networkContext(req);
-    res.json({ status: await getAttendanceStatus(req.session.employee!.userId), network });
+    res.json({ status: await getAttendanceStatus(req.session.employee!.userId, statusAt), network });
   }));
 
   app.post("/api/attendance/start-shift", requireEmployee, asyncRoute(async (req, res) => {
+    const actionAt = requestArrivalTime(req);
     const network = await networkContext(req);
     await startShift(req.session.employee!.userId, {
       ipAddress: network.ipAddress,
       networkVerified: network.networkVerified,
       workstationId: req.session.employee!.workstationId,
-    });
-    res.json({ status: await getAttendanceStatus(req.session.employee!.userId), network });
+    }, actionAt);
+    res.json({ status: await getAttendanceStatus(req.session.employee!.userId, actionAt), network });
   }));
 
   app.post("/api/attendance/end-shift", requireEmployee, asyncRoute(async (req, res) => {
+    const actionAt = requestArrivalTime(req);
     const network = await networkContext(req);
     await endShift(req.session.employee!.userId, {
       ipAddress: network.ipAddress,
       networkVerified: network.networkVerified,
       workstationId: req.session.employee!.workstationId,
-    });
+    }, actionAt);
     delete req.session.employee;
     res.json({ success: true, network });
   }));
 
   app.post("/api/attendance/start-break", requireEmployee, asyncRoute(async (req, res) => {
+    const actionAt = requestArrivalTime(req);
     const network = await networkContext(req);
     if (network.requireNetworkVerification && !network.rawNetworkMatch) {
       throw new AttendanceError("Break actions are only allowed from an approved office network", 403, "NETWORK_REQUIRED");
     }
     const input = z.object({ categoryId: z.coerce.number().int().positive() }).parse(req.body);
-    await startBreak(req.session.employee!.userId, input.categoryId);
-    res.json({ status: await getAttendanceStatus(req.session.employee!.userId), network });
+    await startBreak(req.session.employee!.userId, input.categoryId, actionAt);
+    res.json({ status: await getAttendanceStatus(req.session.employee!.userId, actionAt), network });
   }));
 
   app.post("/api/attendance/end-break", requireEmployee, asyncRoute(async (req, res) => {
+    const actionAt = requestArrivalTime(req);
     const network = await networkContext(req);
     if (network.requireNetworkVerification && !network.rawNetworkMatch) {
       throw new AttendanceError("Break actions are only allowed from an approved office network", 403, "NETWORK_REQUIRED");
     }
-    await endBreak(req.session.employee!.userId);
-    res.json({ status: await getAttendanceStatus(req.session.employee!.userId), network });
+    await endBreak(req.session.employee!.userId, actionAt);
+    res.json({ status: await getAttendanceStatus(req.session.employee!.userId, actionAt), network });
   }));
 
   let botInstance: Awaited<ReturnType<typeof setupBot>> = null;

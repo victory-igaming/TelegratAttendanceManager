@@ -12,10 +12,28 @@ import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { relations, sql } from "drizzle-orm";
 
+export const departments = pgTable(
+  "departments",
+  {
+    id: serial("id").primaryKey(),
+    name: text("name").notNull(),
+    description: text("description"),
+    isActive: boolean("is_active").default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    nameIdx: uniqueIndex("departments_name_idx").on(table.name),
+  }),
+);
+
 /**
  * Employees are the real people whose attendance is tracked.
  * telegramId is nullable because an employee may authenticate on a shared
  * workstation Telegram account using an employee code and PIN.
+ *
+ * department remains as a compatibility/display snapshot for older reports.
+ * departmentId is the authoritative link used for department break policies.
  */
 export const users = pgTable(
   "users",
@@ -27,6 +45,9 @@ export const users = pgTable(
     username: text("username"),
     fullName: text("full_name"),
     email: text("email"),
+    departmentId: integer("department_id").references(() => departments.id, {
+      onDelete: "set null",
+    }),
     department: text("department"),
     timezone: text("timezone").default("Asia/Colombo"),
     country: text("country"),
@@ -39,6 +60,7 @@ export const users = pgTable(
   (table) => ({
     employeeCodeIdx: uniqueIndex("users_employee_code_idx").on(table.employeeCode),
     telegramIdx: uniqueIndex("users_telegram_id_idx").on(table.telegramId),
+    departmentIdx: index("users_department_id_idx").on(table.departmentId),
   }),
 );
 
@@ -47,13 +69,62 @@ export const breakCategories = pgTable("break_categories", {
   name: text("name").notNull(),
   startCommand: text("start_command").notNull().unique(),
   endCommand: text("end_command").notNull().unique(),
-  duration: integer("duration").notNull(), // recommended/max duration in minutes
-  maxOccurrences: integer("max_occurrences"),
+  duration: integer("duration").notNull(), // company default recommended/max duration in minutes
+  maxOccurrences: integer("max_occurrences"), // company default uses per shift
+  /**
+   * Controls whether this break type's configured duration contributes to the
+   * employee's total break allowance.
+   *
+   * Example:
+   * - ON: Meal Break 30m adds 30m to the total allowance.
+   * - OFF: Wash Room does not increase the total allowance.
+   */
+  includeInTotalAllowance: boolean("include_in_total_allowance")
+    .notNull()
+    .default(true),
+
+  /**
+   * Controls whether the employee's actual time on this break contributes to
+   * Used and reduces Remaining.
+   *
+   * This is separate from includeInTotalAllowance.
+   */
   countsTowardAllowance: boolean("counts_toward_allowance").default(true),
   notificationTime: text("notification_time"),
   country: text("country"),
+  icon: text("icon").default("☕"),
   isActive: boolean("is_active").default(true),
 });
+
+/**
+ * One row per department and global break category. Values are copied from the
+ * company defaults when a department/category is created, then can be changed
+ * independently for that department.
+ */
+export const departmentBreakPolicies = pgTable(
+  "department_break_policies",
+  {
+    id: serial("id").primaryKey(),
+    departmentId: integer("department_id")
+      .notNull()
+      .references(() => departments.id, { onDelete: "cascade" }),
+    categoryId: integer("category_id")
+      .notNull()
+      .references(() => breakCategories.id, { onDelete: "cascade" }),
+    duration: integer("duration").notNull(),
+    maxOccurrences: integer("max_occurrences"),
+    isActive: boolean("is_active").default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow(),
+  },
+  (table) => ({
+    departmentCategoryIdx: uniqueIndex("department_break_policies_department_category_idx").on(
+      table.departmentId,
+      table.categoryId,
+    ),
+    departmentIdx: index("department_break_policies_department_idx").on(table.departmentId),
+  }),
+);
 
 export const botSettings = pgTable("bot_settings", {
   id: serial("id").primaryKey(),
@@ -186,11 +257,35 @@ export const auditLogs = pgTable("audit_logs", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow(),
 });
 
-export const breakCategoriesRelations = relations(breakCategories, ({ many }) => ({
-  breaks: many(breaks),
+export const departmentsRelations = relations(departments, ({ many }) => ({
+  users: many(users),
+  breakPolicies: many(departmentBreakPolicies),
 }));
 
-export const usersRelations = relations(users, ({ many }) => ({
+export const departmentBreakPoliciesRelations = relations(
+  departmentBreakPolicies,
+  ({ one }) => ({
+    department: one(departments, {
+      fields: [departmentBreakPolicies.departmentId],
+      references: [departments.id],
+    }),
+    category: one(breakCategories, {
+      fields: [departmentBreakPolicies.categoryId],
+      references: [breakCategories.id],
+    }),
+  }),
+);
+
+export const breakCategoriesRelations = relations(breakCategories, ({ many }) => ({
+  breaks: many(breaks),
+  departmentPolicies: many(departmentBreakPolicies),
+}));
+
+export const usersRelations = relations(users, ({ one, many }) => ({
+  departmentRecord: one(departments, {
+    fields: [users.departmentId],
+    references: [departments.id],
+  }),
   breaks: many(breaks),
   shifts: many(shifts),
   workstationBindings: many(workstationBindings),
@@ -230,6 +325,16 @@ export const workstationBindingsRelations = relations(workstationBindings, ({ on
   }),
 }));
 
+export const insertDepartmentSchema = createInsertSchema(departments).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export const insertDepartmentBreakPolicySchema = createInsertSchema(departmentBreakPolicies).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
 export const insertBotSettingsSchema = createInsertSchema(botSettings).omit({ id: true });
 export const insertTelegramGroupSchema = createInsertSchema(telegramGroups).omit({ id: true });
 export const insertBreakCategorySchema = createInsertSchema(breakCategories).omit({ id: true });
@@ -239,6 +344,10 @@ export const insertShiftSchema = createInsertSchema(shifts).omit({ id: true, tot
 export const insertWorkstationSchema = createInsertSchema(workstations).omit({ id: true, createdAt: true });
 export const insertOfficeNetworkSchema = createInsertSchema(officeNetworks).omit({ id: true, createdAt: true });
 
+export type Department = typeof departments.$inferSelect;
+export type InsertDepartment = z.infer<typeof insertDepartmentSchema>;
+export type DepartmentBreakPolicy = typeof departmentBreakPolicies.$inferSelect;
+export type InsertDepartmentBreakPolicy = z.infer<typeof insertDepartmentBreakPolicySchema>;
 export type User = typeof users.$inferSelect;
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type Break = typeof breaks.$inferSelect;
@@ -252,8 +361,4 @@ export type InsertTelegramGroup = z.infer<typeof insertTelegramGroupSchema>;
 export type Shift = typeof shifts.$inferSelect;
 export type InsertShift = z.infer<typeof insertShiftSchema>;
 export type Workstation = typeof workstations.$inferSelect;
-export type InsertWorkstation = z.infer<typeof insertWorkstationSchema>;
-export type WorkstationBinding = typeof workstationBindings.$inferSelect;
 export type OfficeNetwork = typeof officeNetworks.$inferSelect;
-export type InsertOfficeNetwork = z.infer<typeof insertOfficeNetworkSchema>;
-export type AuditLog = typeof auditLogs.$inferSelect;

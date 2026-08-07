@@ -7,8 +7,10 @@ import { lazy, Suspense } from "react";
 
 const NotFound = lazy(() => import("@/pages/not-found"));
 const Dashboard = lazy(() => import("@/pages/Dashboard"));
+const DepartmentsPage = lazy(() => import("@/pages/Departments"));
 const UsersPage = lazy(() => import("@/pages/Users"));
 const ReportsPage = lazy(() => import("@/pages/Reports"));
+const ReportsMonthPage = lazy(() => import("@/pages/ReportsMonth"));
 const SettingsPage = lazy(() => import("@/pages/Settings"));
 const LoginPage = lazy(() => import("@/pages/Login"));
 const ShiftsPage = lazy(() => import("@/pages/Shifts"));
@@ -46,9 +48,11 @@ function Router() {
         <Route path="/attendance" component={AttendancePage} />
         <Route path="/login" component={LoginPage} />
         <Route path="/" component={Dashboard} />
+        <Route path="/departments" component={DepartmentsPage} />
         <Route path="/users" component={UsersPage} />
         <Route path="/shifts" component={ShiftsPage} />
         <Route path="/reports" component={ReportsPage} />
+        <Route path="/monthreports" component={ReportsMonthPage} />
         <Route path="/settings" component={SettingsPage} />
         <Route component={NotFound} />
       </Switch>
