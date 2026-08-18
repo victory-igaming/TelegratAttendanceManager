@@ -54,6 +54,17 @@ type BreakRecord = {
   startTime: string | Date;
   endTime: string | Date | null;
   duration: number | null;
+  // Snapshot written when the break starts. false means the actual time is
+  // tracked for reporting but does not reduce Used / Remaining.
+  countsTowardAllowance?: boolean | null;
+};
+
+type BreakCategoryRecord = {
+  id: number;
+  name: string;
+  // Company-level switch: "Add configured time to total allowance".
+  includeInTotalAllowance?: boolean | null;
+  countsTowardAllowance?: boolean | null;
 };
 
 type UserRecord = {
@@ -101,6 +112,37 @@ function breakDurationMinutes(record: BreakRecord, now = Date.now()): number {
   const start = new Date(record.startTime).getTime();
   const end = record.endTime ? new Date(record.endTime).getTime() : now;
   return Math.max(0, Math.ceil((end - start) / 60_000));
+}
+
+/**
+ * A tracked-only break remains visible in the report but is excluded from
+ * "Total breaks".
+ *
+ * We prefer the per-break countsTowardAllowance snapshot, then also respect
+ * the current category's includeInTotalAllowance switch requested for this
+ * report. Older rows without a snapshot fall back to the category default.
+ */
+function isTrackedOnlyBreak(
+  record: BreakRecord,
+  categoryById: Map<number, BreakCategoryRecord>,
+): boolean {
+  const category =
+    record.categoryId !== null && record.categoryId !== undefined
+      ? categoryById.get(record.categoryId)
+      : undefined;
+
+  const countsTowardAllowance =
+    record.countsTowardAllowance ??
+    category?.countsTowardAllowance ??
+    true;
+
+  const includedInConfiguredAllowance =
+    category?.includeInTotalAllowance ?? true;
+
+  return (
+    countsTowardAllowance === false ||
+    includedInConfiguredAllowance === false
+  );
 }
 
 function userName(user: UserRecord): string {
@@ -184,6 +226,24 @@ export default function ReportsMonthPage() {
         )}&endDate=${encodeURIComponent(queryEndDate)}`,
       ),
   });
+
+  const {
+    data: breakCategories = [],
+    isLoading: breakCategoriesLoading,
+    error: breakCategoriesError,
+  } = useQuery<BreakCategoryRecord[]>({
+    queryKey: ["/api/settings/categories", "monthly-report-accounting"],
+    queryFn: () =>
+      fetchJson<BreakCategoryRecord[]>("/api/settings/categories"),
+  });
+
+  const breakCategoryById = useMemo(
+    () =>
+      new Map<number, BreakCategoryRecord>(
+        breakCategories.map((category) => [category.id, category]),
+      ),
+    [breakCategories],
+  );
 
   const departments = useMemo(() => {
     const values = new Set(
@@ -283,7 +343,10 @@ export default function ReportsMonthPage() {
 
     const now = Date.now();
     const breakMinutes = selectedEmployeeBreaks.reduce(
-      (total, record) => total + breakDurationMinutes(record, now),
+      (total, record) =>
+        isTrackedOnlyBreak(record, breakCategoryById)
+          ? total
+          : total + breakDurationMinutes(record, now),
       0,
     );
 
@@ -297,6 +360,7 @@ export default function ReportsMonthPage() {
     selectedEmployee,
     selectedEmployeeShifts,
     selectedEmployeeBreaks,
+    breakCategoryById,
   ]);
 
   const handleExport = () => {
@@ -306,8 +370,12 @@ export default function ReportsMonthPage() {
     window.open(url.toString(), "_blank", "noopener,noreferrer");
   };
 
-  const isLoading = usersLoading || shiftsLoading || breaksLoading;
-  const error = shiftsError || breaksError;
+  const isLoading =
+    usersLoading ||
+    shiftsLoading ||
+    breaksLoading ||
+    breakCategoriesLoading;
+  const error = shiftsError || breaksError || breakCategoriesError;
   const selectedDayDetails = useMemo(() => {
     if (!selectedDay || !selectedEmployee) return null;
 
@@ -319,20 +387,40 @@ export default function ReportsMonthPage() {
     const breaksWithDuration = dayBreaks.map((record) => ({
       ...record,
       calculatedDuration: breakDurationMinutes(record),
+      trackedOnly: isTrackedOnlyBreak(record, breakCategoryById),
     }));
 
+    // Counted and tracked-only time are grouped separately.
     const totalsByType = Array.from(
       breaksWithDuration.reduce((map, record) => {
-        const existing = map.get(record.type) || 0;
-        map.set(record.type, existing + record.calculatedDuration);
+        const key = `${record.type}::${record.trackedOnly ? "tracked" : "counted"}`;
+        const existing = map.get(key) || {
+          type: record.type,
+          minutes: 0,
+          trackedOnly: record.trackedOnly,
+        };
+        existing.minutes += record.calculatedDuration;
+        map.set(key, existing);
         return map;
-      }, new Map<string, number>()),
+      }, new Map<string, { type: string; minutes: number; trackedOnly: boolean }>()),
     )
-      .map(([type, minutes]) => ({ type, minutes }))
-      .sort((a, b) => a.type.localeCompare(b.type));
+      .map(([, value]) => value)
+      .sort((a, b) => {
+        if (a.trackedOnly !== b.trackedOnly) {
+          return Number(a.trackedOnly) - Number(b.trackedOnly);
+        }
+        return a.type.localeCompare(b.type);
+      });
 
     const totalBreakMinutes = breaksWithDuration.reduce(
-      (total, record) => total + record.calculatedDuration,
+      (total, record) =>
+        record.trackedOnly ? total : total + record.calculatedDuration,
+      0,
+    );
+
+    const trackedOnlyBreakMinutes = breaksWithDuration.reduce(
+      (total, record) =>
+        record.trackedOnly ? total + record.calculatedDuration : total,
       0,
     );
 
@@ -342,12 +430,14 @@ export default function ReportsMonthPage() {
       dayBreaks: breaksWithDuration,
       totalsByType,
       totalBreakMinutes,
+      trackedOnlyBreakMinutes,
     };
   }, [
     selectedDay,
     selectedEmployee,
     shiftsByUserAndDate,
     breaksByUserAndDate,
+    breakCategoryById,
   ]);
 
   useEffect(() => {
@@ -556,7 +646,9 @@ export default function ReportsMonthPage() {
 
                       const totalBreakMinutes = dayBreaks.reduce(
                         (total, record) =>
-                          total + Number(record.duration || 0),
+                          isTrackedOnlyBreak(record, breakCategoryById)
+                            ? total
+                            : total + breakDurationMinutes(record),
                         0,
                       );
 
@@ -694,7 +786,15 @@ export default function ReportsMonthPage() {
                                   className="truncate rounded bg-sky-100 px-2 py-1 text-[10px] font-medium text-sky-700 dark:bg-sky-950/30 dark:text-sky-300"
                                 >
                                   {record.type} ·{" "}
-                                  {formatMinutes(record.duration || 0)}
+                                  {formatMinutes(
+                                    breakDurationMinutes(record),
+                                  )}
+                                  {isTrackedOnlyBreak(
+                                    record,
+                                    breakCategoryById,
+                                  )
+                                    ? " · tracked only"
+                                    : ""}
                                 </div>
                               ))}
 
@@ -794,6 +894,7 @@ export default function ReportsMonthPage() {
                       value={selectedDayDetails.dayBreaks.length}
                     />
                   </div>
+                 
 
                   {selectedDayDetails.totalsByType.length > 0 && (
                     <div className="mt-5">
@@ -803,10 +904,15 @@ export default function ReportsMonthPage() {
                       <div className="mt-2 flex flex-wrap gap-2">
                         {selectedDayDetails.totalsByType.map((item) => (
                           <span
-                            key={item.type}
-                            className="rounded-full border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300"
+                            key={`${item.type}-${item.trackedOnly ? "tracked" : "counted"}`}
+                            className={
+                              item.trackedOnly
+                                ? "rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-700 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300"
+                                : "rounded-full border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-700 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300"
+                            }
                           >
                             {item.type}: {formatMinutes(item.minutes)}
+                            {item.trackedOnly ? " (tracked only)" : ""}
                           </span>
                         ))}
                       </div>
@@ -818,6 +924,7 @@ export default function ReportsMonthPage() {
                       <h3 className="font-semibold">All break records</h3>
                       <p className="text-xs text-muted-foreground">
                         Every Meal, Smoke, Tea, Wash Room and other break recorded on this day.
+                        Tracked-only breaks stay visible here but are excluded from Total breaks.
                       </p>
                     </div>
 
@@ -827,12 +934,13 @@ export default function ReportsMonthPage() {
                       </div>
                     ) : (
                       <div className="overflow-x-auto">
-                        <table className="w-full min-w-[640px] text-left text-sm">
+                        <table className="w-full min-w-[760px] text-left text-sm">
                           <thead className="bg-muted/20 text-xs uppercase text-muted-foreground">
                             <tr>
                               <th className="px-4 py-3 font-semibold">Break type</th>
                               <th className="px-4 py-3 font-semibold">Start time</th>
                               <th className="px-4 py-3 font-semibold">End time</th>
+                              <th className="px-4 py-3 font-semibold">Accounting</th>
                               <th className="px-4 py-3 text-right font-semibold">Duration</th>
                             </tr>
                           </thead>
@@ -847,6 +955,17 @@ export default function ReportsMonthPage() {
                                   {record.endTime
                                     ? formatInTimeZone(new Date(record.endTime), TIMEZONE, "h:mm:ss a")
                                     : "Active"}
+                                </td>
+                                <td className="px-4 py-3">
+                                  {record.trackedOnly ? (
+                                    <span className="inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
+                                      Tracked only
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300">
+                                      Counts in total
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="px-4 py-3 text-right font-semibold">
                                   {formatMinutes(record.calculatedDuration)}
